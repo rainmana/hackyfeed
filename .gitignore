@@ -3,13 +3,14 @@
 *.db
 
 # Hugo
-site/public/
-site/resources/
-site/.hugo_build.lock
-site/hackyfeed.generated.toml
+**/site/public/
+**/site/resources/
+**/site/.hugo_build.lock
+**/site/hackyfeed.generated.toml
 
 # Go binary
 /hackyfeed
+/hackyfeed.exe
 
 # OS
 .DS_Store
@@ -19,6 +20,6 @@ Thumbs.db
 .idea/
 .vscode/
 *.swp
-site/content/tools/
-site/static/catalog.jsonl
-site/static/catalog.manifest.json
+**/site/content/tools/
+**/site/static/catalog.jsonl
+**/site/static/catalog.manifest.json

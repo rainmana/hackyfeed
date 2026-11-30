@@ -1,6 +1,7 @@
 package summarize
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"net/http"
@@ -88,6 +89,56 @@ func TestRunRejectsInvalidReadmeLimit(t *testing.T) {
 	defer database.Close()
 	if err := runWithClient(database, LLMConfig{}, &config.SummarizeConfig{Enabled: true, MaxReadmeChars: -1}, http.DefaultClient); err == nil {
 		t.Fatal("expected a negative max_readme_chars value to fail")
+	}
+}
+
+func TestDescriptionOnlyCatalogCanBeEnrichedAfterRestore(t *testing.T) {
+	source, err := db.Open(filepath.Join(t.TempDir(), "source.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	repo := db.Repo{FullName: "owner/model", Description: "First description"}
+	if err := db.UpsertRepo(source, &repo); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.SummarizeConfig{MaxReadmeChars: 100}
+	if err := runWithClient(source, LLMConfig{}, cfg, nil); err != nil {
+		t.Fatal(err)
+	}
+	repo.Description = "Updated description"
+	if err := db.UpsertRepo(source, &repo); err != nil {
+		t.Fatal(err)
+	}
+	var catalog bytes.Buffer
+	if _, err := db.ExportCatalog(source, &catalog); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := db.Open(filepath.Join(t.TempDir(), "restored.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	if _, err := db.ImportCatalog(restored, &catalog); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.CatalogRepos(restored)
+	if err != nil || len(rows) != 1 || rows[0].AISummary != "" || rows[0].PublicSummary() != repo.Description {
+		t.Fatalf("restored description-only row: %#v (%v)", rows, err)
+	}
+	cfg.Enabled = true
+	client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		if request.URL.Host == "raw.githubusercontent.com" {
+			return testResponse(http.StatusOK, "README"), nil
+		}
+		return testResponse(http.StatusOK, `{"choices":[{"message":{"content":"Enriched summary"}}]}`), nil
+	})}
+	if err := runWithClient(restored, LLMConfig{APIBase: "https://llm.invalid"}, cfg, client); err != nil {
+		t.Fatal(err)
+	}
+	rows, err = db.CatalogRepos(restored)
+	if err != nil || len(rows) != 1 || rows[0].PublicSummary() != "Enriched summary" {
+		t.Fatalf("enriched row: %#v (%v)", rows, err)
 	}
 }
 
@@ -198,11 +249,59 @@ func TestPerRepositoryErrorsDoNotStarveLaterRows(t *testing.T) {
 	if count, _ := db.SummarizedCount(database); count != 1 {
 		t.Fatalf("expected the fourth row to be processed, got %d summaries", count)
 	}
-	if err := runWithClient(database, LLMConfig{APIBase: "https://llm.invalid/v1", Model: "test"}, cfg, client); err != nil {
-		t.Fatal(err)
+	if err := runWithClient(database, LLMConfig{APIBase: "https://llm.invalid/v1", Model: "test"}, cfg, client); err == nil {
+		t.Fatal("expected a run with only unusable responses to fail")
 	}
 	if count, _ := db.SummarizedCount(database); count != 1 {
 		t.Fatalf("persistent bad rows changed completed state, got %d summaries", count)
+	}
+}
+
+func TestBoundedBatchRetriesAfterOlderPendingRows(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "retry.db")
+	database, err := db.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, repo := range []db.Repo{
+		{FullName: "owner/broken", Stars: 100},
+		{FullName: "owner/ready", Stars: 1, Description: "A working tool"},
+	} {
+		if err := db.UpsertRepo(database, &repo); err != nil {
+			t.Fatal(err)
+		}
+	}
+	client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		if request.URL.Host == "raw.githubusercontent.com" {
+			if strings.HasPrefix(request.URL.Path, "/owner/ready/") {
+				return testResponse(http.StatusNotFound, ""), nil
+			}
+			return testResponse(http.StatusOK, "README"), nil
+		}
+		return testResponse(http.StatusOK, `{"choices":[{"message":{"content":""}}]}`), nil
+	})}
+	cfg := &config.SummarizeConfig{Enabled: true, MaxReadmeChars: 100, BatchLimit: 1}
+	llm := LLMConfig{APIBase: "https://llm.invalid/v1", Model: "test"}
+	if err := runWithClient(database, llm, cfg, client); err == nil {
+		t.Fatal("expected the first, unusable response to fail the batch")
+	}
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+	database, err = db.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := runWithClient(database, llm, cfg, client); err != nil {
+		t.Fatal(err)
+	}
+	var summary string
+	if err := database.QueryRow(`SELECT ai_summary FROM repos WHERE full_name='owner/ready'`).Scan(&summary); err != nil {
+		t.Fatal(err)
+	}
+	if summary != "A working tool" {
+		t.Fatalf("expected the waiting row to be processed, got %q", summary)
 	}
 }
 
@@ -233,5 +332,35 @@ func TestServiceWideLLMFailureTripsCircuit(t *testing.T) {
 	}
 	if llmCalls != 3 {
 		t.Fatalf("expected circuit breaker after 3 calls, got %d", llmCalls)
+	}
+}
+
+func TestUpstreamCircuitReportsFailureAndKeepsCompletedWork(t *testing.T) {
+	database, err := db.Open(filepath.Join(t.TempDir(), "partial.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	for _, name := range []string{"ready", "error1", "error2", "error3", "unattempted"} {
+		if err := db.UpsertRepo(database, &db.Repo{FullName: "owner/" + name}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		if strings.HasPrefix(request.URL.Path, "/owner/ready/") {
+			return testResponse(http.StatusNotFound, ""), nil
+		}
+		if strings.HasPrefix(request.URL.Path, "/owner/unattempted/") {
+			t.Fatal("processing continued after three upstream failures")
+		}
+		return testResponse(http.StatusServiceUnavailable, ""), nil
+	})}
+	cfg := &config.SummarizeConfig{Enabled: true, MaxReadmeChars: 100}
+	if err := runWithClient(database, LLMConfig{}, cfg, client); err == nil || !strings.Contains(err.Error(), "3 consecutive upstream errors (1 completed)") {
+		t.Fatalf("expected partial progress and circuit failure, got %v", err)
+	}
+	pending, err := db.Unsummarized(database)
+	if err != nil || len(pending) != 4 || pending[0].FullName != "owner/unattempted" {
+		t.Fatalf("pending queue after partial progress: %#v (%v)", pending, err)
 	}
 }

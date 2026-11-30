@@ -54,6 +54,16 @@ func VerifyCatalogManifest(data []byte, manifest CatalogManifest) error {
 	return nil
 }
 
+// VerifyLocalCatalogManifest also accepts a Windows checkout of an LF seed
+// when undoing Git's newline conversion reproduces the exact exported digest.
+func VerifyLocalCatalogManifest(data []byte, manifest CatalogManifest) error {
+	err := VerifyCatalogManifest(data, manifest)
+	if err != nil && bytes.Contains(data, []byte("\r\n")) {
+		return VerifyCatalogManifest(bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n")), manifest)
+	}
+	return err
+}
+
 type CatalogEntry struct {
 	FullName    string    `json:"full_name"`
 	Owner       string    `json:"owner"`
@@ -66,10 +76,13 @@ type CatalogEntry struct {
 	FirstSeen   time.Time `json:"first_seen"`
 	Source      string    `json:"source,omitempty"`
 	AISummary   string    `json:"ai_summary"`
+	// Older catalog readers can display the fallback in ai_summary. Current
+	// readers also restore the unfinished work after losing the SQLite cache.
+	SummaryPending bool `json:"summary_pending,omitempty"`
 }
 
 var (
-	catalogOwnerPattern = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$`)
+	catalogOwnerPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,38}$`)
 	catalogNamePattern  = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,100}$`)
 )
 
@@ -93,8 +106,18 @@ func CanonicalGitHubIdentity(fullName string) (owner, name, htmlURL string, err 
 	return parts[0], parts[1], "https://github.com/" + fullName, nil
 }
 
+// PublicSummary also supplies the site and RSS text while enrichment is pending.
+func (r Repo) PublicSummary() string {
+	for _, text := range []string{r.AISummary, r.Description, r.Name} {
+		if summary, err := NormalizeSummary(text); err == nil {
+			return summary
+		}
+	}
+	return r.FullName
+}
+
 func ExportCatalog(database *sql.DB, writer io.Writer) (int, error) {
-	repos, err := AllSummarized(database)
+	repos, err := CatalogRepos(database)
 	if err != nil {
 		return 0, err
 	}
@@ -105,22 +128,19 @@ func ExportCatalog(database *sql.DB, writer io.Writer) (int, error) {
 	encoder := json.NewEncoder(writer)
 	encoder.SetEscapeHTML(true)
 	for _, repo := range repos {
-		summary, err := NormalizeSummary(repo.AISummary)
-		if err != nil {
-			return 0, fmt.Errorf("export %s: %w", repo.FullName, err)
-		}
 		entry := CatalogEntry{
-			FullName:    repo.FullName,
-			Owner:       repo.Owner,
-			Name:        repo.Name,
-			Description: NormalizeMetadata(repo.Description, MaxDescriptionRunes),
-			HTMLURL:     repo.HTMLURL,
-			Stars:       repo.Stars,
-			Language:    NormalizeMetadata(repo.Language, MaxLanguageRunes),
-			Topics:      NormalizeMetadata(repo.Topics, MaxTopicsRunes),
-			FirstSeen:   repo.FirstSeen.UTC(),
-			Source:      NormalizeMetadata(repo.Source, MaxSourceRunes),
-			AISummary:   summary,
+			FullName:       repo.FullName,
+			Owner:          repo.Owner,
+			Name:           repo.Name,
+			Description:    NormalizeMetadata(repo.Description, MaxDescriptionRunes),
+			HTMLURL:        repo.HTMLURL,
+			Stars:          repo.Stars,
+			Language:       NormalizeMetadata(repo.Language, MaxLanguageRunes),
+			Topics:         NormalizeMetadata(repo.Topics, MaxTopicsRunes),
+			FirstSeen:      repo.FirstSeen.UTC(),
+			Source:         NormalizeMetadata(repo.Source, MaxSourceRunes),
+			AISummary:      repo.PublicSummary(),
+			SummaryPending: strings.TrimSpace(repo.AISummary) == "",
 		}
 		if err := encoder.Encode(entry); err != nil {
 			return 0, err
@@ -141,7 +161,7 @@ func ImportCatalog(database *sql.DB, reader io.Reader) (int, error) {
 			full_name, owner, name, description, html_url, stars, language,
 			topics, first_seen, source, ai_summary, summarized_at, published
 		)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, 0)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? THEN NULL ELSE CURRENT_TIMESTAMP END, 0)
 		ON CONFLICT(full_name) DO UPDATE SET
 			owner=CASE WHEN TRIM(repos.owner) = '' THEN excluded.owner ELSE repos.owner END,
 			name=CASE WHEN TRIM(repos.name) = '' THEN excluded.name ELSE repos.name END,
@@ -153,7 +173,7 @@ func ImportCatalog(database *sql.DB, reader io.Reader) (int, error) {
 			first_seen=CASE WHEN excluded.first_seen < repos.first_seen THEN excluded.first_seen ELSE repos.first_seen END,
 			source=CASE WHEN TRIM(repos.source) = '' THEN excluded.source ELSE repos.source END,
 			ai_summary=CASE WHEN TRIM(repos.ai_summary) = '' THEN excluded.ai_summary ELSE repos.ai_summary END,
-			summarized_at=CASE WHEN TRIM(repos.ai_summary) = '' THEN CURRENT_TIMESTAMP ELSE repos.summarized_at END
+			summarized_at=CASE WHEN TRIM(repos.ai_summary) = '' THEN excluded.summarized_at ELSE repos.summarized_at END
 	`)
 	if err != nil {
 		return 0, err
@@ -189,10 +209,13 @@ func ImportCatalog(database *sql.DB, reader io.Reader) (int, error) {
 		} else if lookupErr != sql.ErrNoRows {
 			return 0, fmt.Errorf("catalog line %d: identity lookup: %w", lineNumber, lookupErr)
 		}
+		if entry.SummaryPending {
+			entry.AISummary = ""
+		}
 		if _, err := statement.Exec(
 			entry.FullName, entry.Owner, entry.Name, entry.Description,
 			entry.HTMLURL, entry.Stars, entry.Language, entry.Topics,
-			entry.FirstSeen.UTC(), entry.Source, entry.AISummary,
+			entry.FirstSeen.UTC(), entry.Source, entry.AISummary, entry.SummaryPending,
 		); err != nil {
 			return 0, fmt.Errorf("catalog line %d: %w", lineNumber, err)
 		}

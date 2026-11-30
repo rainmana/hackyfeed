@@ -55,7 +55,7 @@ func TestCatalogRoundTrip(t *testing.T) {
 		t.Fatalf("expected one imported record, got %d", imported)
 	}
 
-	restored, err := AllSummarized(target)
+	restored, err := CatalogRepos(target)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,6 +85,49 @@ func TestImportCatalogIsAtomic(t *testing.T) {
 	}
 	if count != 0 {
 		t.Fatalf("failed import must roll back, got %d rows", count)
+	}
+}
+
+func TestCatalogRestoresPendingWorkWithoutOverwritingEnrichment(t *testing.T) {
+	source, err := Open(filepath.Join(t.TempDir(), "source.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	if err := UpsertRepo(source, &Repo{FullName: "sample/viewer", Description: "Model viewer"}); err != nil {
+		t.Fatal(err)
+	}
+	var snapshot bytes.Buffer
+	if n, err := ExportCatalog(source, &snapshot); err != nil || n != 1 {
+		t.Fatalf("pending export: count=%d err=%v", n, err)
+	}
+	var entry CatalogEntry
+	if err := json.Unmarshal(snapshot.Bytes(), &entry); err != nil || !entry.SummaryPending || entry.AISummary != "Model viewer" {
+		t.Fatalf("unexpected public entry: %+v err=%v", entry, err)
+	}
+	target, err := Open(filepath.Join(t.TempDir(), "recovered.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	restore := func() {
+		t.Helper()
+		if _, err := ImportCatalog(target, bytes.NewReader(snapshot.Bytes())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	restore()
+	pending, err := Unsummarized(target)
+	if err != nil || len(pending) != 1 || pending[0].PublicSummary() != "Model viewer" {
+		t.Fatalf("pending work after recovery: %+v err=%v", pending, err)
+	}
+	if err := SetSummary(target, pending[0].ID, "Enriched summary"); err != nil {
+		t.Fatal(err)
+	}
+	restore()
+	rows, err := CatalogRepos(target)
+	if err != nil || len(rows) != 1 || rows[0].AISummary != "Enriched summary" || !rows[0].FirstSeen.Equal(entry.FirstSeen) {
+		t.Fatalf("enriched row after repeat restore: %+v err=%v", rows, err)
 	}
 }
 
@@ -127,7 +170,7 @@ func TestImportCatalogPreservesNewerLocalState(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	repos, err := AllSummarized(database)
+	repos, err := CatalogRepos(database)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +202,7 @@ func TestImportCatalogRepairsWhitespaceOnlyLegacySummary(t *testing.T) {
 	if _, err := ImportCatalog(database, strings.NewReader(catalog)); err != nil {
 		t.Fatal(err)
 	}
-	repos, err := AllSummarized(database)
+	repos, err := CatalogRepos(database)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +225,7 @@ func TestCheckedInCatalogSeed(t *testing.T) {
 	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
 		t.Fatal(err)
 	}
-	if err := VerifyCatalogManifest(seed, manifest); err != nil {
+	if err := VerifyLocalCatalogManifest(seed, manifest); err != nil {
 		t.Fatal(err)
 	}
 
@@ -229,14 +272,17 @@ func TestCatalogManifestDetectsTruncation(t *testing.T) {
 func TestCanonicalGitHubIdentityBoundsComponents(t *testing.T) {
 	validOwner := strings.Repeat("a", 39)
 	validRepo := strings.Repeat("b", 100)
-	if _, _, _, err := CanonicalGitHubIdentity(validOwner + "/" + validRepo); err != nil {
-		t.Fatalf("expected boundary identity to be valid: %v", err)
+	for _, fullName := range []string{validOwner + "/" + validRepo, "legacy-owner-/repo", "legacy-owner--/repo"} {
+		if _, _, url, err := CanonicalGitHubIdentity(fullName); err != nil || url != "https://github.com/"+fullName {
+			t.Fatalf("invalid canonical identity for %q: %q (%v)", fullName, url, err)
+		}
 	}
 	for _, fullName := range []string{
 		strings.Repeat("a", 40) + "/repo",
 		"owner/" + strings.Repeat("b", 101),
 		"-owner/repo",
-		"owner-/repo",
+		"owner-/repo?rewrite",
+		"owner-/repo/subpath",
 		"owner/.",
 		"owner/..",
 	} {
@@ -280,7 +326,7 @@ func TestCatalogBoundsExternalMetadataAndStillRoundTrips(t *testing.T) {
 	if _, err := ImportCatalog(target, bytes.NewReader(output.Bytes())); err != nil {
 		t.Fatal(err)
 	}
-	restored, err := AllSummarized(target)
+	restored, err := CatalogRepos(target)
 	if err != nil {
 		t.Fatal(err)
 	}

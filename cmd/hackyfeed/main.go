@@ -35,10 +35,17 @@ func main() {
 	if err != nil {
 		log.Fatalf("config: %v", err)
 	}
+	if baseURL := os.Getenv("HACKYFEED_BASE_URL"); baseURL != "" {
+		cfg.Site.BaseURL = strings.TrimRight(baseURL, "/") + "/"
+		if err := cfg.Validate(); err != nil {
+			log.Fatalf("HACKYFEED_BASE_URL: %v", err)
+		}
+	}
 
-	dbPath := envOr("HACKYFEED_DB", "hackyfeed.db")
-	siteDir := envOr("HACKYFEED_SITE", "site")
-	catalogPath := envOr("HACKYFEED_CATALOG", filepath.Join("data", "catalog.jsonl"))
+	feedDir := filepath.Dir(cfgPath)
+	dbPath := envOr("HACKYFEED_DB", filepath.Join(feedDir, "hackyfeed.db"))
+	siteDir := envOr("HACKYFEED_SITE", filepath.Join(feedDir, "site"))
+	catalogPath := envOr("HACKYFEED_CATALOG", filepath.Join(feedDir, "data", "catalog.jsonl"))
 
 	database, err := db.Open(dbPath)
 	if err != nil {
@@ -63,12 +70,7 @@ func main() {
 		if err := restoreCatalogIfEmpty(database, cfg.Site.BaseURL, catalogPath); err != nil {
 			log.Fatalf("restore: %v", err)
 		}
-		llm := summarize.LLMConfig{
-			APIBase: envOr("LLM_API_BASE", "http://localhost:4000/v1"),
-			APIKey:  os.Getenv("LLM_API_KEY"),
-			Model:   envOr("LLM_MODEL", "gpt-4o-mini"),
-		}
-		if err := summarize.Run(database, llm, &cfg.Summarize); err != nil {
+		if err := summarizeRepositories(database, &cfg.Summarize); err != nil {
 			log.Fatalf("summarize: %v", err)
 		}
 
@@ -76,11 +78,8 @@ func main() {
 		if err := restoreCatalogIfEmpty(database, cfg.Site.BaseURL, catalogPath); err != nil {
 			log.Fatalf("restore: %v", err)
 		}
-		if err := generate.Run(database, siteDir, cfg); err != nil {
+		if err := generateCatalog(database, siteDir, cfg); err != nil {
 			log.Fatalf("generate: %v", err)
-		}
-		if err := exportCatalog(database, filepath.Join(siteDir, "static", "catalog.jsonl")); err != nil {
-			log.Fatalf("catalog export: %v", err)
 		}
 
 	case "all":
@@ -89,24 +88,15 @@ func main() {
 		}
 		token := os.Getenv("GITHUB_TOKEN")
 		log.Println("=== fetch ===")
-		if err := fetch.Run(database, token, &cfg.Fetch); err != nil {
-			log.Fatalf("fetch: %v", err)
-		}
+		fetchErr := fetch.Run(database, token, &cfg.Fetch)
 		log.Println("=== summarize ===")
-		llm := summarize.LLMConfig{
-			APIBase: envOr("LLM_API_BASE", "http://localhost:4000/v1"),
-			APIKey:  os.Getenv("LLM_API_KEY"),
-			Model:   envOr("LLM_MODEL", "gpt-4o-mini"),
-		}
-		if err := summarize.Run(database, llm, &cfg.Summarize); err != nil {
-			log.Fatalf("summarize: %v", err)
-		}
+		summaryErr := summarizeRepositories(database, &cfg.Summarize)
 		log.Println("=== generate ===")
-		if err := generate.Run(database, siteDir, cfg); err != nil {
+		if err := generateCatalog(database, siteDir, cfg); err != nil {
 			log.Fatalf("generate: %v", err)
 		}
-		if err := exportCatalog(database, filepath.Join(siteDir, "static", "catalog.jsonl")); err != nil {
-			log.Fatalf("catalog export: %v", err)
+		if err := errors.Join(fetchErr, summaryErr); err != nil {
+			log.Fatalf("generated catalog with upstream errors: %v", err)
 		}
 		log.Println("=== done ===")
 
@@ -118,7 +108,7 @@ func main() {
 		if err := restoreCatalogState(database, cfg.Site.BaseURL, catalogPath, true); err != nil {
 			log.Fatalf("restore: %v", err)
 		}
-		count, err := db.SummarizedCount(database)
+		count, err := db.Count(database)
 		if err != nil {
 			log.Fatalf("restore: %v", err)
 		}
@@ -154,7 +144,11 @@ func main() {
 		if err != nil {
 			log.Fatalf("database count: %v", err)
 		}
-		log.Printf("Database OK (%d repositories)", count)
+		summarized, err := db.SummarizedCount(database)
+		if err != nil {
+			log.Fatalf("database count: %v", err)
+		}
+		log.Printf("Database OK (%d repositories, %d summarized, %d pending)", count, summarized, count-summarized)
 
 	case "reset":
 		count, err := db.ResetSummaries(database)
@@ -174,6 +168,26 @@ func main() {
 		fmt.Printf("Unknown command: %s\n", os.Args[1])
 		os.Exit(1)
 	}
+}
+
+func summarizeRepositories(database *sql.DB, cfg *config.SummarizeConfig) error {
+	llm := summarize.LLMConfig{
+		APIBase: os.Getenv("LLM_API_BASE"),
+		APIKey:  os.Getenv("LLM_API_KEY"),
+		Model:   envOr("LLM_MODEL", "gpt-4o-mini"),
+	}
+	if cfg.Enabled && llm.APIBase == "" {
+		log.Print("[summarize] LLM_API_BASE is unset; publishing descriptions and keeping repositories queued for enrichment")
+		return nil
+	}
+	return summarize.Run(database, llm, cfg)
+}
+
+func generateCatalog(database *sql.DB, siteDir string, cfg *config.Config) error {
+	if err := generate.Run(database, siteDir, cfg); err != nil {
+		return err
+	}
+	return exportCatalog(database, filepath.Join(siteDir, "static", "catalog.jsonl"))
 }
 
 func parseRestoreArgs(arguments []string) (bool, error) {
@@ -206,7 +220,7 @@ func restoreCatalogIfEmpty(database *sql.DB, baseURL, localPath string) error {
 }
 
 func restoreCatalogState(database *sql.DB, baseURL, localPath string, strictRemote bool) error {
-	before, err := db.SummarizedCount(database)
+	before, err := db.Count(database)
 	if err != nil {
 		return err
 	}
@@ -235,14 +249,14 @@ func restoreCatalogState(database *sql.DB, baseURL, localPath string, strictRemo
 		log.Printf("[restore] merged %d records from %s", localCount, localPath)
 	}
 
-	after, err := db.SummarizedCount(database)
+	after, err := db.Count(database)
 	if err != nil {
 		return err
 	}
 	if after == 0 {
 		log.Printf("[restore] no prior catalog found; starting with an empty database")
 	} else {
-		log.Printf("[restore] %d summarized repositories available", after)
+		log.Printf("[restore] %d repositories available", after)
 	}
 	return nil
 }
@@ -258,7 +272,7 @@ func importCatalogFile(database *sql.DB, path string) (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		if err := db.VerifyCatalogManifest(body, manifest); err != nil {
+		if err := db.VerifyLocalCatalogManifest(body, manifest); err != nil {
 			return 0, err
 		}
 	} else if !os.IsNotExist(manifestErr) {

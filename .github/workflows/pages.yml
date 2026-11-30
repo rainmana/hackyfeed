@@ -4,7 +4,6 @@ on:
   push:
     branches: [main]
   schedule:
-    # Changing this schedule also re-enables it after GitHub inactivity pauses.
     - cron: "17 14 * * *"
   workflow_dispatch:
 
@@ -40,14 +39,21 @@ jobs:
           hugo-version: "0.164.0"
           extended: true
 
-      - name: Restore working database cache
-        id: database-cache
+      - name: Restore HackyFeed database cache
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: hackyfeed.db
           key: hackyfeed-db-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             hackyfeed-db-${{ runner.os }}-
+
+      - name: Restore LLM feed database cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: feeds/llm/hackyfeed.db
+          key: llm-db-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            llm-db-${{ runner.os }}-
 
       - name: Build CLI
         run: go build -o hackyfeed ./cmd/hackyfeed/
@@ -57,44 +63,35 @@ jobs:
           HUGO_BIN: hugo
         run: go test ./...
 
-      - name: Restore durable catalog state
-        run: ./hackyfeed restore --allow-empty
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
+        id: pages
 
-      - name: Remove legacy cached README bodies
-        run: ./hackyfeed purge-readmes
-
-      - name: Check database
-        run: ./hackyfeed doctor
-
-      # A push safely republishes known state. Scheduled and manual runs also
-      # perform the potentially expensive discovery and summarization update.
-      - name: Fetch repositories
-        if: github.event_name != 'push'
+      - name: Build HackyFeed
+        id: security
         env:
+          PAGES_BASE: ${{ steps.pages.outputs.base_url }}
+          MODE: ${{ github.event_name == 'push' && 'restore' || 'update' }}
           GITHUB_TOKEN: ${{ secrets.GH_PAT || github.token }}
-        run: ./hackyfeed fetch
-
-      - name: Summarize new repositories
-        if: github.event_name != 'push'
-        env:
           LLM_API_BASE: ${{ secrets.LLM_API_BASE }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_MODEL: ${{ vars.LLM_MODEL || 'gpt-4o-mini' }}
-        run: ./hackyfeed summarize
+        run: bash .github/scripts/build-feed.sh . "$PAGES_BASE" "$MODE"
 
-      - name: Generate site and public catalog
-        run: ./hackyfeed generate
+      - name: Build LLM Tool Feed
+        id: llm
+        env:
+          PAGES_BASE: ${{ steps.pages.outputs.base_url }}
+          MODE: ${{ github.event_name == 'push' && 'restore' || 'update' }}
+          GITHUB_TOKEN: ${{ secrets.GH_PAT || github.token }}
+          LLM_API_BASE: ${{ secrets.LLM_API_BASE }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_MODEL: ${{ vars.LLM_MODEL || 'gpt-4o-mini' }}
+        run: bash .github/scripts/build-feed.sh feeds/llm "${PAGES_BASE%/}/llm" "$MODE"
 
-      - name: Build Hugo site
-        run: hugo --config hugo.toml,hackyfeed.generated.toml --minify
-        working-directory: site
-
-      - name: Verify RSS artifact
+      - name: Assemble Pages artifact
         run: |
-          test -s site/public/feed.xml
-          test -s site/public/catalog.manifest.json
-
-      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
+          mkdir -p site/public/llm
+          cp -R feeds/llm/site/public/. site/public/llm/
 
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
         with:
@@ -106,9 +103,22 @@ jobs:
 
       # Cache is only a resumable work area. The published catalog and checked-in
       # seed are the durable sources of truth. Save even when a later step fails.
-      - name: Save working database cache
-        if: always()
+      - name: Save HackyFeed database cache
+        if: always() && steps.security.outputs.cache_ok == 'true'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: hackyfeed.db
           key: hackyfeed-db-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Save LLM feed database cache
+        if: always() && steps.llm.outputs.cache_ok == 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: feeds/llm/hackyfeed.db
+          key: llm-db-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Report upstream failures after publishing available data
+        if: steps.security.outputs.fetch == 'failed' || steps.security.outputs.summarize == 'failed' || steps.llm.outputs.fetch == 'failed' || steps.llm.outputs.summarize == 'failed'
+        run: |
+          echo "::error::Published verified feeds. See the build warnings for upstream failures."
+          exit 1

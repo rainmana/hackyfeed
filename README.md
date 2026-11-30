@@ -4,160 +4,65 @@
 [![Update & Deploy](https://github.com/rainmana/hackyfeed/actions/workflows/pages.yml/badge.svg)](https://github.com/rainmana/hackyfeed/actions/workflows/pages.yml)
 [RSS feed](https://rainmana.github.io/hackyfeed/feed.xml)
 
-HackyFeed is a self-updating GitHub Pages catalog for discovering cybersecurity tools. It searches GitHub, summarizes new repositories through any OpenAI-compatible API, renders a Hugo site, and publishes a small, standards-friendly RSS feed.
+This repository builds two GitHub repository catalogs. HackyFeed covers cybersecurity tools. The LLM Tool Feed tracks model serving, evaluation, and retrieval. Each has its own SQLite database, recovery catalog, website, and RSS feed. Both use the same Go CLI and Hugo theme.
 
-The repository is also intended to be forked into other focused catalogs, including an LLM tooling feed.
+## Try the LLM feed
 
-## How it works
+Install Go 1.25.6 (see `go.mod`) and Hugo Extended 0.164.0. From a fresh checkout, run these commands in PowerShell. The starter catalog contains llama.cpp, Ollama, and vLLM. Previewing it needs no API credentials.
 
-```text
-GitHub API ──> SQLite ──> AI summary ──> Hugo pages ──> GitHub Pages
-                 │                            │
-                 └──── public catalog ────────┘
-```
-
-Third-party READMEs are transient input to the summarizer. They are not stored in the catalog and are never copied into the site. Generated pages contain bounded, YAML-quoted metadata only, Hugo's raw HTML renderer remains disabled, and generation stages a complete replacement before changing the current tool collection.
-
-The CLI commands are:
-
-| Command | Purpose |
-| --- | --- |
-| `hackyfeed fetch` | Discover and update repositories from GitHub topics and awesome lists. |
-| `hackyfeed summarize` | Summarize repositories that do not yet have a summary. |
-| `hackyfeed generate` | Generate Hugo pages and the public recovery catalog. |
-| `hackyfeed all` | Run fetch, summarize, and generate. |
-| `hackyfeed restore` | Merge the last published catalog and the checked-in seed into SQLite. Use `--allow-empty` only for a brand-new feed. |
-| `hackyfeed doctor` | Run a SQLite integrity check and report the repository count. |
-| `hackyfeed catalog-import [path]` | Import a catalog JSONL file. |
-| `hackyfeed catalog-export [path]` | Export summarized public state as JSONL. |
-| `hackyfeed reset` | Clear summaries so they can be regenerated. |
-| `hackyfeed purge-readmes` | Explicitly remove legacy stored README bodies from an older database. |
-
-## Quick start
-
-Requirements:
-
-- Go 1.25.6 or the compatible version declared in `go.mod`
-- Hugo Extended 0.164.0
-- A GitHub token for higher API limits
-- An OpenAI-compatible endpoint for summarization
-
-Build and restore the known catalog:
-
-```bash
-go build -o hackyfeed ./cmd/hackyfeed/
-./hackyfeed restore
-./hackyfeed generate
+```powershell
+go build -o hackyfeed.exe ./cmd/hackyfeed
+cd feeds/llm
+..\..\hackyfeed.exe catalog-import
+..\..\hackyfeed.exe generate
 hugo server --source site --config hugo.toml,hackyfeed.generated.toml
 ```
 
-To perform a full update, set the environment variables described below and run:
+Open [the local LLM feed](http://localhost:1313/feed.xml). To discover more projects, stop the preview with Ctrl+C, run `..\..\hackyfeed.exe all` in the same directory, then restart Hugo. On macOS or Linux, build with `go build -o hackyfeed ./cmd/hackyfeed` and run `../../hackyfeed` from `feeds/llm`.
 
-```bash
-./hackyfeed all
-```
+To work with HackyFeed, run the same CLI commands from the repository root. Use `catalog-import` for an offline build from its 1,070-entry seed. Use `restore` to merge the latest published history before making a local update. The checked-in HackyFeed configuration points at the original deployment. Set `site.base_url` or `HACKYFEED_BASE_URL` to your own published URL when running a fork locally.
 
-On Windows, the built executable is `hackyfeed.exe`; set environment variables in PowerShell rather than using the Unix-style `.env` loading pattern.
+## From discovery to RSS
 
-## RSS
+1. `fetch` searches configured GitHub topics and curated lists. It upserts repository identities in SQLite and preserves their first discovery dates across repeat runs. Topic searches sample up to 300 recently updated matches per topic. The current filter also skips archived repositories and descriptions that fail its mostly-ASCII heuristic.
+2. `generate` renders **every discovery**. Entries awaiting enrichment use the repository description, or the repository name when the description is empty. HTML and RSS can update immediately after a fetch.
+3. `summarize` optionally replaces the description with a bounded model-written summary. The batch limit caps the number of repositories attempted per run. Failed rows stay in the queue. The LLM Tool Feed uses GitHub descriptions by default.
+4. Hugo builds the homepage and `feed.xml`. RSS includes the 50 most recently discovered tools, full UTC publication dates, stable absolute item links, and plain-text descriptions. Re-fetching or enriching an existing project preserves its discovery date.
 
-The feed is published at [`/feed.xml`](https://rainmana.github.io/hackyfeed/feed.xml) and advertised from every page.
+Upstream READMEs are transient summarizer input. Public pages contain bounded, quoted metadata. The generator stages the tool collection before replacing it, and the theme renders untrusted text with raw HTML disabled.
 
-Its contract is intentionally narrow:
+| Command | Purpose |
+| --- | --- |
+| `fetch`, `summarize`, `generate` | Run an individual stage. |
+| `all` | Fetch, summarize, then generate source pages and recovery files. Reports upstream failures after writing available results. Run Hugo to build or serve the site. |
+| `restore` | Verify and merge the published catalog, then fill gaps from the seed. Use `--allow-empty` for a new feed. |
+| `doctor` | Check SQLite integrity and report total, summarized, and pending counts. Pending entries can already appear in RSS. |
+| `catalog-import [path]`, `catalog-export [path]` | Import or export public catalog JSONL. Export also writes its manifest. |
+| `reset`, `purge-readmes` | Clear summaries for regeneration, or remove legacy README bodies from SQLite. |
 
-- only tool pages are included;
-- newest discoveries appear first with full UTC timestamps;
-- links and GUIDs are absolute and stable;
-- descriptions contain only bounded plain-text AI summaries;
-- the feed is limited to the newest 50 tools;
-- About, Disclaimer, README content, scripts, and relative links are excluded.
+## Configuration and recovery
 
-The Hugo integration test builds a deliberately hostile sample with `--minify`, parses the resulting feed, and enforces that contract.
+The CLI reads `hackyfeed.toml` in its working directory. You can also select `feeds/llm/hackyfeed.toml` with `HACKYFEED_CONFIG` from the repository root. Database, seed, and site defaults follow the selected config file. The LLM profile uses the theme under the root `site/themes/`. The [template guide](docs/template-guide.md) describes how to specialize a feed.
 
-## Durable state and recovery
+| Variable | Use |
+| --- | --- |
+| `GITHUB_TOKEN` | Optional GitHub token for higher search limits. |
+| `LLM_API_BASE`, `LLM_API_KEY`, `LLM_MODEL` | Optional enrichment endpoint, endpoint-specific key, and model (default `gpt-4o-mini`). Set the base explicitly, including for a local service such as `http://localhost:4000/v1`. |
+| `HACKYFEED_CONFIG` | Configuration file, default `hackyfeed.toml`. |
+| `HACKYFEED_BASE_URL` | Override the canonical and published-recovery URL, including the feed's path. |
+| `HACKYFEED_DB`, `HACKYFEED_SITE`, `HACKYFEED_CATALOG` | Override the selected config's default `hackyfeed.db`, `site/`, or `data/catalog.jsonl`. Explicit relative paths resolve from the working directory. |
 
-SQLite is the fast working database, not the only copy of the catalog.
+Each generated site includes a recovery catalog and a manifest with the record count and SHA-256 digest. New JSONL records with `summary_pending: true` carry fallback display text and stay eligible for enrichment after a restore. Existing version 1 seeds remain readable. Git stores checked-in JSONL with LF line endings so a Windows checkout gets the same digest.
 
-- `data/catalog.jsonl` is a checked-in recovery seed containing 1,070 historical summaries, including 74 entries recovered from the last successful live deployment.
-- `data/catalog.manifest.json` records the schema version, record count, and SHA-256 digest; restore rejects mismatched published state.
-- Every successful generation publishes a refreshed catalog and matching manifest with the site.
-- A clean run restores the newest published catalog first, then fills any gaps from the seed.
-- GitHub Actions cache preserves in-progress work, including summaries completed before a later failure, but it is treated as disposable.
+## Publishing a fork
 
-Catalogs contain bounded public repository metadata and AI summaries only. Raw README bodies and credentials are excluded. Legacy cached README bodies are removed explicitly with `purge-readmes` so simply opening a local database remains non-destructive.
+1. In **Settings → Pages → Build and deployment**, select **GitHub Actions**. Enable workflows in the fork. If the schedule shows as inactive, open **Actions → Update & Deploy → Enable workflow**.
+2. A push to `main` builds from the recovered catalogs. A manual **Run workflow** or the daily schedule also discovers repositories. Actions uses the repository's actual Pages URL, including a custom domain or project path.
+3. Subscribe to `feed.xml` for HackyFeed and `llm/feed.xml` for LLM tools, under that Pages URL. Each feed publishes its own catalog and manifest at the same level as its RSS file.
 
-## Configuration and reuse
+The built-in GitHub token is sufficient for ordinary discovery. `GH_PAT` is an optional repository secret. Set `LLM_API_BASE`, `LLM_API_KEY` (if needed), and the optional `LLM_MODEL` variable to enable configured AI enrichment. The default HackyFeed batch is 25 attempts. Actions caps each enrichment stage at 15 minutes.
 
-Discovery, categorization, and summarization are configured in `hackyfeed.toml`. The file is required, unknown keys fail validation, and an explicit `[categories.rules]` table replaces the cybersecurity defaults instead of merging with them.
-
-For an LLM tooling catalog, a starting point could be:
-
-```toml
-[fetch]
-topics = [
-  "llm",
-  "large-language-models",
-  "ai-agents",
-  "mcp",
-  "rag",
-  "prompt-engineering",
-]
-min_stars = 10
-
-[summarize]
-system_prompt = """You catalog LLM developer tools. Given a repository README, write a concise technical summary covering the tool's purpose, intended workflow, and distinguishing capability. Respond with summary text only."""
-
-[categories]
-default_category = "llm-tools"
-
-[categories.rules]
-agents = ["agent", "multi-agent", "orchestration"]
-mcp = ["mcp", "model-context-protocol"]
-rag = ["rag", "retrieval", "vector-database"]
-evaluation = ["eval", "benchmark", "observability"]
-```
-
-When creating a new feed, update:
-
-1. `[site]` in `hackyfeed.toml`.
-2. Topic, category, and prompt rules for the new domain.
-3. The Curated Sources, About, and Disclaimer pages under `site/content/`.
-4. GitHub Pages settings, repository secrets, and the optional `LLM_MODEL` Actions variable.
-5. The recovery seed and manifest: export the new catalog instead of reusing HackyFeed's cybersecurity data.
-
-`hackyfeed generate` writes `site/hackyfeed.generated.toml`, making `[site]` the authoritative branding and canonical-URL configuration. The checked-in `site/hugo.toml` contains structural Hugo settings and deliberately generic fallback identity only.
-
-See [the template guide](docs/template-guide.md) for the extraction checklist and the design boundaries that should remain intact.
-
-## Environment variables
-
-| Variable | Description | Required |
-| --- | --- | --- |
-| `GITHUB_TOKEN` | GitHub token used for discovery. | Recommended |
-| `LLM_API_BASE` | Base URL of an OpenAI-compatible API. | For summarization |
-| `LLM_API_KEY` | API key for the summarization endpoint. | Endpoint-dependent |
-| `LLM_MODEL` | Model name; defaults to `gpt-4o-mini`. | No |
-| `HACKYFEED_DB` | SQLite path; defaults to `hackyfeed.db`. | No |
-| `HACKYFEED_SITE` | Hugo site directory; defaults to `site`. | No |
-| `HACKYFEED_CONFIG` | TOML configuration path; defaults to `hackyfeed.toml`. | No |
-| `HACKYFEED_CATALOG` | Recovery seed path; defaults to `data/catalog.jsonl`. | No |
-
-## GitHub Actions
-
-The deployment workflow behaves differently by trigger to make updates predictable:
-
-- a push to `main` tests and republishes known catalog state without calling the LLM;
-- scheduled and manual runs also fetch and summarize new repositories;
-- Hugo is pinned, Go follows `go.mod`, and every reusable action is pinned to a full commit SHA;
-- the database cache is explicitly saved even if a later build or deployment step fails.
-
-Configure these repository secrets:
-
-- `LLM_API_BASE`
-- `LLM_API_KEY`
-- `GH_PAT` (optional; the workflow falls back to `github.token`)
-
-Set the repository's Pages source to **GitHub Actions**. Public repositories can have scheduled workflows paused after prolonged inactivity; a push still runs the deployment workflow.
+A failed upstream stage can still publish recovered entries and new discoveries. The run reports the failed stage after deploy. Restore, generation, or artifact verification failures stop deployment. CI builds both feeds at a sample fork URL and verifies the recovery digest, RSS count, GUIDs, and rendered item destinations.
 
 ## Changelog
 
@@ -229,15 +134,15 @@ This release repairs the original end-to-end pipeline and replaces the fragile g
 
 ## Validation
 
-Run the full suite, including the real Hugo integration test:
+From the repository root, run the Go suite with Hugo on your path. On PowerShell use the following commands.
 
-```bash
-HUGO_BIN=hugo go test ./...
+```powershell
+$env:HUGO_BIN = "hugo"
+go test ./...
 go vet ./...
-hugo --source site --config hugo.toml,hackyfeed.generated.toml --minify
 ```
 
-CI also imports the checked-in seed, generates all tool pages, and performs a production Hugo build.
+On macOS or Linux, use `HUGO_BIN=hugo go test ./...` and `go vet ./...`. The tests cover repeat discovery, unavailable enrichment, catalog recovery and RSS under a fork URL. CI also builds both sites from their checked-in seeds and validates the finished artifacts.
 
 ## Project structure
 
@@ -250,6 +155,7 @@ internal/summarize/  README-to-summary pipeline
 internal/generate/   Safe Hugo page generation and RSS integration tests
 data/                Checked-in recovery seed
 site/                Hugo site and custom RSS template
+feeds/llm/           LLM Tool Feed configuration, seed, and site
 docs/                Recovery journal and template notes
 .github/workflows/   CI and Pages deployment
 ```

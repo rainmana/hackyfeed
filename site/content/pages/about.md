@@ -5,29 +5,14 @@ layout: "single"
 
 ## About HackyFeed
 
-HackyFeed is a community-driven cybersecurity tools aggregator, inspired by [KitPloit](https://www.kitploit.com) which went offline in 2025.
+HackyFeed is an open-source catalog of cybersecurity tools on GitHub, inspired by KitPloit. Browse the [latest discoveries]({{< relref "/" >}}) or subscribe to the [RSS feed]({{< relref path="/" outputFormat="rss" >}}). The feed lists the 50 most recent discoveries. An item's date tells you when the catalog first saw the repository.
 
-The goal is simple: **make it easy to discover new and useful cybersecurity tools from GitHub.**
+### How a repository gets listed
 
-### How It Works
+A scheduled or manual update searches GitHub topics and the configured [curated sources]({{< relref "/awesome" >}}). Each new entry links to the upstream repository and shows its GitHub description. If the project has no description, the entry uses its name. When model enrichment is enabled, a later update can replace that text with a short summary based on the project's README. The entry keeps its original link and discovery date.
 
-1. A Go CLI tool queries the GitHub API daily for repositories tagged with security-related topics (pentesting, exploit, red-team, OSINT, etc.)
-2. New discoveries are stored in a local SQLite database
-3. An AI pipeline (via LiteLLM) reads each tool's README and generates a concise summary
-4. Hugo renders the summaries into this static site
-5. GitHub Actions deploys it automatically
+### Other feeds
 
-### Sources
+The [LLM Tool Feed](../../llm/) tracks model serving, evaluation, and retrieval. It uses the same software and has its own [RSS subscription](../../llm/feed.xml).
 
-- **GitHub Topics**: pentesting, exploit, red-team, offensive-security, OSINT, vulnerability-scanner, bug-bounty, and more
-- **[awesome-rainmana](https://github.com/rainmana/awesome-rainmana)**: A curated list of starred GitHub repositories
-
-### Open Source
-
-HackyFeed is fully open source under the MIT License. The entire pipeline — from data collection to site generation — is available at [github.com/rainmana/hackyfeed](https://github.com/rainmana/hackyfeed).
-
-Contributions, suggestions, and tool submissions are welcome via GitHub Issues.
-
-### RSS
-
-Subscribe to the feed at [/feed.xml](/hackyfeed/feed.xml) to get notified of new tools.
+The source code, setup instructions, and issue tracker are available in the [HackyFeed project on GitHub](https://github.com/rainmana/hackyfeed). HackyFeed uses the MIT License.

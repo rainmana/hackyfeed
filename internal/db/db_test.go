@@ -51,6 +51,10 @@ func TestOpenPreservesLegacyReadmesUntilExplicitPurge(t *testing.T) {
 	if _, err := database.Exec(`UPDATE repos SET readme_raw='legacy body' WHERE full_name='owner/tool'`); err != nil {
 		t.Fatal(err)
 	}
+	// Simulate a working database from before the summary retry queue existed.
+	if _, err := database.Exec(`ALTER TABLE repos DROP COLUMN last_summary_attempt`); err != nil {
+		t.Fatal(err)
+	}
 	database.Close()
 
 	database, err = Open(path)
@@ -64,6 +68,9 @@ func TestOpenPreservesLegacyReadmesUntilExplicitPurge(t *testing.T) {
 	}
 	if body != "legacy body" {
 		t.Fatalf("opening the database changed legacy data: %q", body)
+	}
+	if pending, err := Unsummarized(database); err != nil || len(pending) != 1 {
+		t.Fatalf("legacy entry missing from the migrated queue: %v (%v)", pending, err)
 	}
 	purged, err := PurgeReadmes(database)
 	if err != nil {
@@ -197,7 +204,7 @@ func TestSummaryWorkflow(t *testing.T) {
 		t.Fatal("should no longer be unsummarized")
 	}
 
-	summarized, err := AllSummarized(database)
+	summarized, err := CatalogRepos(database)
 	if err != nil {
 		t.Fatal(err)
 	}

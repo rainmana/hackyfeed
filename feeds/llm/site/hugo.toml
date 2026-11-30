@@ -1,0 +1,23 @@
+baseURL = "http://localhost:1313/"
+title = "LLM Tool Feed"
+locale = "en-US"
+timeZone = "UTC"
+themesDir = "../../../site/themes"
+theme = "hackyfeed-theme"
+
+[taxonomies]
+  category = "categories"
+  tag = "tags"
+
+[outputs]
+  home = ["HTML", "RSS"]
+
+[outputFormats.RSS]
+  mediatype = "application/rss+xml"
+  baseName = "feed"
+
+[markup.goldmark.renderer]
+  unsafe = false
+
+[pagination]
+  pagerSize = 25

@@ -18,7 +18,8 @@ import (
 )
 
 type ghSearchResult struct {
-	Items []ghRepo `json:"items"`
+	Items             []ghRepo `json:"items"`
+	IncompleteResults bool     `json:"incomplete_results"`
 }
 
 type ghRepo struct {
@@ -38,6 +39,8 @@ type ghOwner struct {
 	Login string `json:"login"`
 }
 
+var errCatalogWrite = errors.New("write catalog")
+
 func Run(database *sql.DB, token string, cfg *config.FetchConfig) error {
 	client := &http.Client{Timeout: 30 * time.Second}
 	attempted := 0
@@ -48,6 +51,9 @@ func Run(database *sql.DB, token string, cfg *config.FetchConfig) error {
 		attempted++
 		log.Printf("[fetch] topic: %s", topic)
 		if err := fetchTopic(client, database, token, topic, cfg.MinStars); err != nil {
+			if errors.Is(err, errCatalogWrite) {
+				return err
+			}
 			log.Printf("[fetch] error on topic %s: %v", topic, err)
 			discoveryErrors = append(discoveryErrors, fmt.Errorf("topic %s: %w", topic, err))
 		} else {
@@ -60,6 +66,9 @@ func Run(database *sql.DB, token string, cfg *config.FetchConfig) error {
 		attempted++
 		log.Printf("[fetch] awesome list: %s", awesomeURL)
 		if err := fetchAwesome(client, database, awesomeURL); err != nil {
+			if errors.Is(err, errCatalogWrite) {
+				return err
+			}
 			log.Printf("[fetch] error on awesome list: %v", err)
 			discoveryErrors = append(discoveryErrors, fmt.Errorf("awesome list %s: %w", awesomeURL, err))
 		} else {
@@ -73,7 +82,7 @@ func Run(database *sql.DB, token string, cfg *config.FetchConfig) error {
 		return fmt.Errorf("all %d discovery sources failed: %w", attempted, errors.Join(discoveryErrors...))
 	}
 	if len(discoveryErrors) > 0 {
-		log.Printf("[fetch] completed with %d of %d sources successful", succeeded, attempted)
+		return fmt.Errorf("%d of %d discovery sources succeeded: %w", succeeded, attempted, errors.Join(discoveryErrors...))
 	}
 	return nil
 }
@@ -113,9 +122,22 @@ func fetchTopic(client *http.Client, database *sql.DB, token, topic string, minS
 		if err := json.Unmarshal(body, &result); err != nil {
 			return err
 		}
+		if result.Items == nil {
+			return fmt.Errorf("GitHub search page %d is missing its items array", page)
+		}
+		if result.IncompleteResults {
+			if page == 1 && len(result.Items) == 0 {
+				return fmt.Errorf("GitHub reported incomplete results and returned no repositories")
+			}
+			log.Printf("[fetch] topic %s page %d: GitHub reported incomplete results; processing %d returned repositories", topic, page, len(result.Items))
+		}
 
 		for _, r := range result.Items {
 			if r.Archived || !IsLikelyEnglish(r.Description) {
+				continue
+			}
+			if _, _, _, err := db.CanonicalGitHubIdentity(r.FullName); err != nil {
+				log.Printf("[fetch] skipping invalid repository identity on topic %s, page %d: %v", topic, page, err)
 				continue
 			}
 			if err := db.UpsertRepo(database, &db.Repo{
@@ -130,7 +152,7 @@ func fetchTopic(client *http.Client, database *sql.DB, token, topic string, minS
 				LastPushed:  r.PushedAt,
 				Source:      "github-topic",
 			}); err != nil {
-				return fmt.Errorf("upsert %s: %w", r.FullName, err)
+				return fmt.Errorf("%w for %s: %w", errCatalogWrite, r.FullName, err)
 			}
 		}
 
@@ -223,7 +245,7 @@ func fetchAwesome(client *http.Client, database *sql.DB, rawURL string) error {
 	}
 	for _, r := range repos {
 		if err := db.UpsertRepo(database, &r); err != nil {
-			return fmt.Errorf("upsert %s: %w", r.FullName, err)
+			return fmt.Errorf("%w for %s: %w", errCatalogWrite, r.FullName, err)
 		}
 	}
 	log.Printf("[fetch] parsed %d repos from awesome list", len(repos))
