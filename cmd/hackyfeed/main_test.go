@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,37 @@ import (
 
 	"github.com/rainmana/hackyfeed/internal/db"
 )
+
+func TestLocalCatalogRestoresWindowsCheckout(t *testing.T) {
+	literal := `{"full_name":"tools/model-viewer","first_seen":"2026-04-01T00:00:00Z","ai_summary":"Browse local models."}`
+	catalog := []byte(literal + "\n")
+	manifest, err := json.Marshal(db.NewCatalogManifest(catalog, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "catalog.jsonl")
+	if err := os.WriteFile(catalogManifestPath(path), manifest, 0644); err != nil {
+		t.Fatal(err)
+	}
+	database, err := db.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	crlf := []byte(literal + "\r\n")
+	if err := os.WriteFile(path, crlf, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if count, err := importCatalogFile(database, path); err != nil || count != 1 {
+		t.Fatalf("Windows checkout import: count=%d err=%v", count, err)
+	}
+	if err := os.WriteFile(path, bytes.ReplaceAll(crlf, []byte("Browse"), []byte("Change")), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := importCatalogFile(database, path); err == nil {
+		t.Fatal("changed catalog must still fail manifest verification")
+	}
+}
 
 func TestWriteFileAtomicReplacesExistingFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "catalog.jsonl")

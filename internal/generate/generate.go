@@ -26,7 +26,7 @@ func Run(database *sql.DB, siteDir string, cfg *config.Config) error {
 }
 
 func runWithPageWriter(database *sql.DB, siteDir string, cfg *config.Config, writeFile func(string, []byte, os.FileMode) error) error {
-	repos, err := db.AllSummarized(database)
+	repos, err := db.CatalogRepos(database)
 	if err != nil {
 		return err
 	}
@@ -220,14 +220,7 @@ func renderToolMarkdown(r db.Repo, cfg *config.CategoriesConfig, slug string) st
 		tagYAML = fmt.Sprintf("tags:\n  - %s\n", yamlString(strings.ToLower(r.Language)))
 	}
 
-	summary := normalizeSummary(r.AISummary)
-	if summary == "" {
-		summary = normalizeSummary(r.Description)
-	}
-	if summary == "" {
-		summary = r.Name
-	}
-
+	summary := r.PublicSummary()
 	publishedAt := r.FirstSeen
 	if publishedAt.IsZero() {
 		publishedAt = time.Unix(0, 0).UTC()
@@ -272,14 +265,6 @@ func yamlString(s string) string {
 	}
 	output.WriteByte('"')
 	return output.String()
-}
-
-func normalizeSummary(s string) string {
-	normalized, err := db.NormalizeSummary(s)
-	if err != nil {
-		return ""
-	}
-	return normalized
 }
 
 func CategorizeTool(r db.Repo, cfg *config.CategoriesConfig) []string {

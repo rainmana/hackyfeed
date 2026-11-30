@@ -65,25 +65,15 @@ func runWithClient(database *sql.DB, llm LLMConfig, cfg *config.SummarizeConfig,
 	if cfg.MaxReadmeChars <= 0 || cfg.MaxReadmeChars > config.MaxReadmeCharsLimit {
 		return fmt.Errorf("max_readme_chars must be between 1 and %d", config.MaxReadmeCharsLimit)
 	}
+	if !cfg.Enabled {
+		log.Println("[summarize] AI disabled; publishing repository descriptions and keeping the enrichment queue")
+		return nil
+	}
 	repos, err := db.Unsummarized(database)
 	if err != nil {
 		return err
 	}
 	log.Printf("[summarize] %d repos need summaries", len(repos))
-
-	if !cfg.Enabled {
-		log.Println("[summarize] AI disabled, using repo descriptions as summaries")
-		for _, r := range repos {
-			summary := r.Description
-			if summary == "" {
-				summary = r.Name
-			}
-			if err := db.SetSummary(database, r.ID, summary); err != nil {
-				return fmt.Errorf("save fallback summary for %s: %w", r.FullName, err)
-			}
-		}
-		return nil
-	}
 
 	if cfg.BatchLimit > 0 && len(repos) > cfg.BatchLimit {
 		log.Printf("[summarize] batch limit %d, processing %d of %d", cfg.BatchLimit, cfg.BatchLimit, len(repos))
@@ -91,12 +81,15 @@ func runWithClient(database *sql.DB, llm LLMConfig, cfg *config.SummarizeConfig,
 	}
 
 	prompt := ResolvePrompt(cfg.SystemPrompt, cfg.Tone)
+	const maxConsecutiveServiceErrors = 3
 	consecutiveServiceErrors := 0
-	serviceFailures := 0
 	completed := 0
 	var runErrors []error
 
 	for _, r := range repos {
+		if err := db.MarkSummaryAttempt(database, r.ID); err != nil {
+			return fmt.Errorf("record summary attempt for %s: %w", r.FullName, err)
+		}
 		readme, err := FetchReadme(client, r.FullName, cfg.MaxReadmeChars)
 		if err != nil {
 			if errors.Is(err, ErrReadmeNotFound) {
@@ -115,9 +108,8 @@ func runWithClient(database *sql.DB, llm LLMConfig, cfg *config.SummarizeConfig,
 			log.Printf("[summarize] transient README error for %s: %v", r.FullName, err)
 			runErrors = append(runErrors, fmt.Errorf("read README for %s: %w", r.FullName, err))
 			consecutiveServiceErrors++
-			serviceFailures++
-			if consecutiveServiceErrors >= 3 {
-				return fmt.Errorf("summarization stopped after %d consecutive upstream errors: %w", consecutiveServiceErrors, errors.Join(runErrors...))
+			if consecutiveServiceErrors >= maxConsecutiveServiceErrors {
+				break
 			}
 			continue
 		}
@@ -129,9 +121,8 @@ func runWithClient(database *sql.DB, llm LLMConfig, cfg *config.SummarizeConfig,
 			var serviceError *llmServiceError
 			if errors.As(err, &serviceError) {
 				consecutiveServiceErrors++
-				serviceFailures++
-				if consecutiveServiceErrors >= 3 {
-					return fmt.Errorf("summarization stopped after %d consecutive service errors: %w", consecutiveServiceErrors, errors.Join(runErrors...))
+				if consecutiveServiceErrors >= maxConsecutiveServiceErrors {
+					break
 				}
 			} else {
 				consecutiveServiceErrors = 0
@@ -147,9 +138,12 @@ func runWithClient(database *sql.DB, llm LLMConfig, cfg *config.SummarizeConfig,
 		log.Printf("[summarize] ✓ %s", r.FullName)
 		time.Sleep(500 * time.Millisecond)
 	}
+	if consecutiveServiceErrors >= maxConsecutiveServiceErrors {
+		return fmt.Errorf("stopped after %d consecutive upstream errors (%d completed): %w", consecutiveServiceErrors, completed, errors.Join(runErrors...))
+	}
 	if len(runErrors) > 0 {
 		log.Printf("[summarize] completed with %d repository-level errors; failed rows remain queued", len(runErrors))
-		if completed == 0 && serviceFailures > 0 {
+		if completed == 0 {
 			return fmt.Errorf("summarization failed for every attempted repository: %w", errors.Join(runErrors...))
 		}
 	}
@@ -260,10 +254,9 @@ func callLLMOnce(client *http.Client, llm LLMConfig, systemPrompt, repoName, rea
 		return "", true, &llmServiceError{err: fmt.Errorf("rate limited (429)")}
 	case resp.StatusCode >= 500:
 		return "", true, &llmServiceError{err: fmt.Errorf("server error (%d)", resp.StatusCode)}
-	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound:
-		return "", false, &llmServiceError{err: fmt.Errorf("LLM API %d: %s", resp.StatusCode, string(respBody))}
 	case resp.StatusCode != 200:
-		return "", false, &llmServiceError{err: fmt.Errorf("LLM API %d: %s", resp.StatusCode, string(respBody))}
+		// Providers may echo credentials or prompt text in error bodies.
+		return "", false, &llmServiceError{err: fmt.Errorf("LLM API %d (%s)", resp.StatusCode, http.StatusText(resp.StatusCode))}
 	}
 
 	var cr chatResp

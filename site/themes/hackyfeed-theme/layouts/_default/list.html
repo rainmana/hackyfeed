@@ -1,4 +1,5 @@
 {{ define "main" }}
+{{ if or .IsHome (eq .Section "tools") }}
 <div class="feed-header">
   <h1 class="cursor" style="color:var(--accent);margin-bottom:0.3rem;">~/{{ .Site.Title | urlize }} $</h1>
   <p style="color:var(--text-muted);margin-bottom:1.5rem;">{{ .Site.Params.description }}</p>
@@ -38,4 +39,15 @@
 </div>
 
 {{ template "_internal/pagination.html" . }}
+{{ else }}
+<article class="page-content">
+  <h1>{{ .Title }}</h1>
+  {{ .Content }}
+  {{ with .Pages }}
+  <ul>
+    {{ range . }}<li><a href="{{ .RelPermalink }}">{{ .LinkTitle }}</a></li>{{ end }}
+  </ul>
+  {{ end }}
+</article>
+{{ end }}
 {{ end }}

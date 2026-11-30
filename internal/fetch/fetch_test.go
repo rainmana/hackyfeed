@@ -1,6 +1,10 @@
 package fetch
 
 import (
+	"bytes"
+	"errors"
+	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -10,6 +14,71 @@ import (
 	"github.com/rainmana/hackyfeed/internal/config"
 	"github.com/rainmana/hackyfeed/internal/db"
 )
+
+type searchReply string
+
+func (reply searchReply) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(reply)))}, nil
+}
+
+func TestTopicSearchDistinguishesEmptyMalformedAndPartialPages(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		body        string
+		wantError   bool
+		wantWarning string
+		count       int
+	}{
+		{name: "empty", body: `{"items":[],"incomplete_results":false}`},
+		{name: "missing items", body: `{}`, wantError: true},
+		{name: "null items", body: `{"items":null}`, wantError: true},
+		{name: "empty incomplete", body: `{"items":[],"incomplete_results":true}`, wantError: true},
+		{name: "usable incomplete", body: `{"items":[{"full_name":"owner/library"}],"incomplete_results":true}`, wantWarning: "incomplete results", count: 1},
+		{name: "invalid row followed by valid rows", body: `{"items":[{"full_name":"owner/../library"},{"full_name":"legacy--/dataset"},{"full_name":"owner/library"}]}`, wantWarning: "skipping invalid repository identity", count: 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			database, err := db.Open(filepath.Join(t.TempDir(), "topic.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer database.Close()
+			var logs bytes.Buffer
+			defer log.SetOutput(log.Writer())
+			log.SetOutput(&logs)
+			client := &http.Client{Transport: searchReply(test.body)}
+			err = fetchTopic(client, database, "", "llm", 10)
+			if (err != nil) != test.wantError {
+				t.Fatalf("unexpected search error: %v", err)
+			}
+			if !strings.Contains(logs.String(), test.wantWarning) {
+				t.Fatalf("missing %q warning: %s", test.wantWarning, logs.String())
+			}
+			if count, err := db.Count(database); err != nil || count != test.count {
+				t.Fatalf("count = %d, want %d (error %v)", count, test.count, err)
+			}
+		})
+	}
+}
+
+func TestDatabaseWriteFailureIsFatalAfterSuccessfulSource(t *testing.T) {
+	database, err := db.Open(filepath.Join(t.TempDir(), "write-failure.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if _, err := database.Exec(`CREATE TRIGGER fail_writes BEFORE INSERT ON repos
+			WHEN new.full_name='owner/second' BEGIN SELECT RAISE(ABORT,'test write failed'); END`); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "- [library](https://github.com/owner"+r.URL.Path+")")
+	}))
+	defer server.Close()
+	err = Run(database, "", &config.FetchConfig{AwesomeLists: []string{server.URL + "/first", server.URL + "/second"}})
+	if !errors.Is(err, errCatalogWrite) {
+		t.Fatalf("expected catalog write failure to reach caller, got %v", err)
+	}
+}
 
 func TestParseAwesomeMarkdown(t *testing.T) {
 	md := `## Go
@@ -63,9 +132,9 @@ func TestRunFailsWhenAllDiscoverySourcesFail(t *testing.T) {
 	}
 }
 
-func TestRunAllowsPartialDiscoverySuccess(t *testing.T) {
+func TestRunReportsFailedSourcesAndKeepsSuccessfulRows(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
-		if request.URL.Path == "/failed" {
+		if strings.HasPrefix(request.URL.Path, "/failed") {
 			http.Error(response, "upstream failed", http.StatusBadGateway)
 			return
 		}
@@ -78,9 +147,9 @@ func TestRunAllowsPartialDiscoverySuccess(t *testing.T) {
 	}
 	defer database.Close()
 
-	err = Run(database, "", &config.FetchConfig{AwesomeLists: []string{server.URL + "/failed", server.URL + "/ok"}})
-	if err != nil {
-		t.Fatal(err)
+	err = Run(database, "", &config.FetchConfig{AwesomeLists: []string{server.URL + "/failed-first", server.URL + "/ok", server.URL + "/failed-last"}})
+	if err == nil || !strings.Contains(err.Error(), "/failed-first") || !strings.Contains(err.Error(), "/failed-last") {
+		t.Fatalf("expected both failed source URLs, got %v", err)
 	}
 	count, err := db.Count(database)
 	if err != nil {

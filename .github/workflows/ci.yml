@@ -39,21 +39,7 @@ jobs:
       - name: Build CLI
         run: go build -o hackyfeed ./cmd/hackyfeed/
 
-      - name: Restore checked-in seed
-        env:
-          HACKYFEED_DB: ${{ runner.temp }}/hackyfeed-ci.db
-        run: ./hackyfeed catalog-import data/catalog.jsonl
-
-      - name: Generate site and public catalog
-        env:
-          HACKYFEED_DB: ${{ runner.temp }}/hackyfeed-ci.db
-        run: ./hackyfeed generate
-
-      - name: Production Hugo build
-        run: hugo --config hugo.toml,hackyfeed.generated.toml --minify
-        working-directory: site
-
-      - name: Verify RSS artifact
+      - name: Build and verify both feeds from their seeds
         run: |
-          test -s site/public/feed.xml
-          test -s site/public/catalog.manifest.json
+          bash .github/scripts/build-feed.sh . https://example.org/fork seed
+          bash .github/scripts/build-feed.sh feeds/llm https://example.org/fork/llm seed

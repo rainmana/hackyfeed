@@ -1,0 +1,27 @@
+[site]
+title = "LLM Tool Feed"
+base_url = "http://localhost:1313/"
+description = "Newly discovered GitHub tools for running, evaluating, and building with language models."
+tagline = "Inference, evaluation, and retrieval"
+author = "LLM Tool Feed"
+
+[fetch]
+topics = ["llm-serving", "llm-evaluation", "retrieval-augmented-generation"]
+min_stars = 10
+awesome_lists = []
+
+[summarize]
+# Repository descriptions work without an LLM endpoint.
+enabled = false
+batch_limit = 20
+max_readme_chars = 4000
+tone = "technical"
+system_prompt = "Describe what this LLM developer tool does and who would use it. Write two concise sentences in a {{.Tone}} tone using the README as source material. Return plain text."
+
+[categories]
+default_category = "llm-tools"
+
+[categories.rules]
+inference = ["inference", "llm-serving", "model-serving", "ggml", "ollama"]
+evaluation = ["llm-evaluation", "evaluation", "benchmark"]
+retrieval = ["retrieval-augmented-generation", "retrieval", "rag"]

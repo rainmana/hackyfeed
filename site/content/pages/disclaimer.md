@@ -28,7 +28,7 @@ Nothing on this site represents the views, opinions, or positions of the site ma
 
 ### No Warranty
 
-This site and its content are provided "as is" without warranty of any kind. We make no guarantees about the accuracy, completeness, or reliability of tool descriptions, which are generated using AI summarization.
+This site and its content are provided "as is" without warranty of any kind. Listings use repository descriptions or AI-generated summaries. We make no guarantees about their accuracy, completeness, or reliability.
 
 ### Liability
 

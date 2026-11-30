@@ -18,6 +18,9 @@ import (
 type rssDocument struct {
 	Channel struct {
 		Items []rssItem `xml:"item"`
+		Self  struct {
+			Href string `xml:"href,attr"`
+		} `xml:"http://www.w3.org/2005/Atom link"`
 	} `xml:"channel"`
 }
 
@@ -40,11 +43,7 @@ func TestHugoBuildProducesBoundedToolOnlyRSS(t *testing.T) {
 
 	contentDir := t.TempDir()
 	toolsDir := filepath.Join(contentDir, "tools")
-	pagesDir := filepath.Join(contentDir, "pages")
 	if err := os.MkdirAll(toolsDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(pagesDir, 0755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -70,14 +69,22 @@ func TestHugoBuildProducesBoundedToolOnlyRSS(t *testing.T) {
 		}
 	}
 
-	staticPage := "---\ntitle: \"About test\"\n---\n\nThis page must not enter the tool feed.\n"
-	if err := os.WriteFile(filepath.Join(pagesDir, "about.md"), []byte(staticPage), 0644); err != nil {
-		t.Fatal(err)
-	}
-
 	outputDir := filepath.Join(t.TempDir(), "public")
 	cacheDir := filepath.Join(t.TempDir(), "cache")
 	siteDir := filepath.Clean(filepath.Join("..", "..", "site"))
+	for _, name := range []string{"pages/about.md", "awesome/_index.md"} {
+		source, err := os.ReadFile(filepath.Join(siteDir, "content", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(contentDir, name)
+		if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(target, source, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	baseConfig, err := filepath.Abs(filepath.Join(siteDir, "hugo.toml"))
 	if err != nil {
 		t.Fatal(err)
@@ -85,7 +92,7 @@ func TestHugoBuildProducesBoundedToolOnlyRSS(t *testing.T) {
 	generatedConfig := filepath.Join(t.TempDir(), "hackyfeed.generated.toml")
 	generatedConfigContents, err := renderHugoConfig(&config.SiteConfig{
 		Title:       "HackyFeed",
-		BaseURL:     "https://rainmana.github.io/hackyfeed/",
+		BaseURL:     "https://example.org/catalog/",
 		Description: "A cybersecurity tools aggregator",
 		Author:      "rainmana",
 		Tagline:     "> test",
@@ -125,6 +132,9 @@ func TestHugoBuildProducesBoundedToolOnlyRSS(t *testing.T) {
 	if len(feed.Channel.Items) != 50 {
 		t.Fatalf("expected 50 feed items, got %d", len(feed.Channel.Items))
 	}
+	if feed.Channel.Self.Href != "https://example.org/catalog/feed.xml" {
+		t.Fatalf("incorrect subscription URL: %q", feed.Channel.Self.Href)
+	}
 	if feed.Channel.Items[0].Title != "tool-54" {
 		t.Fatalf("expected newest tool first, got %q", feed.Channel.Items[0].Title)
 	}
@@ -135,10 +145,10 @@ func TestHugoBuildProducesBoundedToolOnlyRSS(t *testing.T) {
 
 	for _, item := range feed.Channel.Items {
 		description := html.UnescapeString(item.Description)
-		if item.Title == "About test" {
+		if item.Title == "About" {
 			t.Fatal("non-tool page leaked into RSS")
 		}
-		if !strings.HasPrefix(item.Link, "https://rainmana.github.io/hackyfeed/tools/") {
+		if !strings.HasPrefix(item.Link, "https://example.org/catalog/tools/") {
 			t.Fatalf("expected absolute canonical item link, got %q", item.Link)
 		}
 		if item.GUID.IsPermaLink != "true" || item.GUID.Value != item.Link {
@@ -158,11 +168,18 @@ func TestHugoBuildProducesBoundedToolOnlyRSS(t *testing.T) {
 		}
 	}
 
-	homeBytes, err := os.ReadFile(filepath.Join(outputDir, "index.html"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(homeBytes), "About test") {
-		t.Fatal("non-tool page leaked into the home feed")
+	for _, tc := range []struct{ path, want, reject string }{
+		{"index.html", "tool-54", "About HackyFeed"},
+		{"pages/index.html", "/catalog/pages/about/", "tool-54"},
+		{"awesome/index.html", "Curated repository lists", "tool-54"},
+		{"pages/about/index.html", "/catalog/feed.xml", "/hackyfeed/feed.xml"},
+	} {
+		page, err := os.ReadFile(filepath.Join(outputDir, tc.path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(page), tc.want) || strings.Contains(string(page), tc.reject) {
+			t.Errorf("%s must contain %q and exclude %q", tc.path, tc.want, tc.reject)
+		}
 	}
 }

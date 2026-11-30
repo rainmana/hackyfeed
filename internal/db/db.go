@@ -49,6 +49,7 @@ func Open(path string) (*sql.DB, error) {
 		ai_summary TEXT DEFAULT '',
 		readme_raw TEXT DEFAULT '',
 		summarized_at DATETIME,
+		last_summary_attempt DATETIME,
 		published BOOLEAN DEFAULT 0
 	);
 	CREATE INDEX IF NOT EXISTS idx_repos_published ON repos(published);
@@ -61,13 +62,20 @@ func Open(path string) (*sql.DB, error) {
 	// Keep compatibility with databases created by early versions. Legacy
 	// README bodies are never queried for generation or exported; removing them
 	// is an explicit maintenance operation so opening a DB stays non-destructive.
-	if _, err := db.Exec(`ALTER TABLE repos ADD COLUMN readme_raw TEXT DEFAULT ''`); err != nil {
+	for _, column := range []struct{ name, declaration string }{
+		{"readme_raw", "TEXT DEFAULT ''"},
+		{"last_summary_attempt", "DATETIME"},
+	} {
+		_, alterErr := db.Exec("ALTER TABLE repos ADD COLUMN " + column.name + " " + column.declaration)
+		if alterErr == nil {
+			continue
+		}
 		// SQLite reports a duplicate-column error for already-migrated databases.
 		// Verify the column exists before treating the migration as successful.
 		var count int
-		if checkErr := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('repos') WHERE name='readme_raw'`).Scan(&count); checkErr != nil || count != 1 {
+		if checkErr := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('repos') WHERE name=?`, column.name).Scan(&count); checkErr != nil || count != 1 {
 			db.Close()
-			return nil, fmt.Errorf("migrate readme_raw column: %w", err)
+			return nil, fmt.Errorf("migrate %s column: %w", column.name, alterErr)
 		}
 	}
 	return db, nil
@@ -131,7 +139,9 @@ func UpsertRepo(db *sql.DB, r *Repo) error {
 }
 
 func Unsummarized(db *sql.DB) ([]Repo, error) {
-	rows, err := db.Query(`SELECT id, full_name, owner, name, description, html_url, stars, language, topics FROM repos WHERE TRIM(ai_summary) = '' ORDER BY stars DESC`)
+	rows, err := db.Query(`SELECT id, full_name, owner, name, description, html_url, stars, language, topics
+		FROM repos WHERE TRIM(ai_summary) = ''
+		ORDER BY COALESCE(last_summary_attempt, first_seen), stars DESC, id`)
 	if err != nil {
 		return nil, err
 	}
@@ -145,6 +155,13 @@ func Unsummarized(db *sql.DB) ([]Repo, error) {
 		repos = append(repos, r)
 	}
 	return repos, rows.Err()
+}
+
+// MarkSummaryAttempt puts an unfinished attempt behind older queued work, even
+// when this process exits during the upstream request.
+func MarkSummaryAttempt(db *sql.DB, id int64) error {
+	_, err := db.Exec(`UPDATE repos SET last_summary_attempt=strftime('%Y-%m-%d %H:%M:%f', 'now') WHERE id=?`, id)
+	return err
 }
 
 func SetSummary(db *sql.DB, id int64, summary string) error {
@@ -206,7 +223,7 @@ func NormalizeSummary(summary string) (string, error) {
 
 // ResetSummaries clears all summaries so they can be regenerated
 func ResetSummaries(db *sql.DB) (int64, error) {
-	r, err := db.Exec(`UPDATE repos SET ai_summary='', readme_raw='', summarized_at=NULL, published=0`)
+	r, err := db.Exec(`UPDATE repos SET ai_summary='', readme_raw='', summarized_at=NULL, last_summary_attempt=NULL, published=0`)
 	if err != nil {
 		return 0, err
 	}
@@ -230,8 +247,8 @@ func PurgeReadmes(db *sql.DB) (int64, error) {
 	return count, nil
 }
 
-func AllSummarized(db *sql.DB) ([]Repo, error) {
-	rows, err := db.Query(`SELECT id, full_name, owner, name, description, html_url, stars, language, topics, first_seen, source, ai_summary FROM repos WHERE TRIM(ai_summary) != '' ORDER BY first_seen DESC, full_name ASC`)
+func CatalogRepos(db *sql.DB) ([]Repo, error) {
+	rows, err := db.Query(`SELECT id, full_name, owner, name, description, html_url, stars, language, topics, first_seen, source, ai_summary FROM repos ORDER BY first_seen DESC, full_name ASC`)
 	if err != nil {
 		return nil, err
 	}
