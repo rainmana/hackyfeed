@@ -20,6 +20,8 @@ jobs:
   update-and-deploy:
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    env:
+      PAGES_ARTIFACT: github-pages-${{ github.run_id }}-${{ github.run_attempt }}
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -95,11 +97,36 @@ jobs:
 
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
         with:
+          name: ${{ env.PAGES_ARTIFACT }}
           path: site/public
 
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@cd2ce8fcbc39b97be8ca5fce6e763baed58fa128 # v5
+        with:
+          artifact_name: ${{ env.PAGES_ARTIFACT }}
+
+      - name: Verify published catalog manifests
+        env:
+          PAGES_BASE: ${{ steps.pages.outputs.base_url }}
+        run: |
+          set -euo pipefail
+          verify_manifest() {
+            local path=$1
+            for attempt in {1..12}; do
+              if curl --fail --silent --show-error --location --max-time 10 \
+                  "${PAGES_BASE%/}/$path?deployment=$PAGES_ARTIFACT&check=$attempt" \
+                  | cmp -s "site/public/$path" -; then
+                echo "Verified published $path"
+                return 0
+              fi
+              sleep 10
+            done
+            echo "::error::Published $path did not match the verified build."
+            return 1
+          }
+          verify_manifest catalog.manifest.json
+          verify_manifest llm/catalog.manifest.json
 
       # Cache is only a resumable work area. The published catalog and checked-in
       # seed are the durable sources of truth. Save even when a later step fails.
