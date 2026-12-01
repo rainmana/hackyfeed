@@ -1,8 +1,25 @@
 {{ define "main" }}
 {{ if or .IsHome (eq .Section "tools") }}
+{{ $tools := where .Site.RegularPages "Section" "tools" }}
+{{ $paginator := .Paginate $tools.ByDate.Reverse }}
 <div class="feed-header">
   <h1 class="cursor" style="color:var(--accent);margin-bottom:0.3rem;">~/{{ .Site.Title | urlize }} $</h1>
   <p style="color:var(--text-muted);margin-bottom:1.5rem;">{{ .Site.Params.description }}</p>
+
+  {{ if and .IsHome (eq $paginator.PageNumber 1) }}
+    {{ with .Site.Params.llmFeedPath }}
+    <section class="llm-feed" aria-labelledby="llm-feed">
+      <h2 id="llm-feed">LLM-Feed</h2>
+      <p>GitHub tools for running, evaluating, and building with language models.</p>
+      <ul id="llm-latest" aria-label="Latest LLM tools" hidden></ul>
+      <div class="llm-feed-links">
+        <a href="{{ . | relURL }}">Browse LLM tools →</a>
+        <a id="llm-rss" href="{{ printf "%sfeed.xml" . | relURL }}">Subscribe via RSS</a>
+      </div>
+    </section>
+    <script defer src="{{ "js/llm-preview.js" | relURL }}"></script>
+    {{ end }}
+  {{ end }}
 
   <div class="sort-bar">
     <span class="sort-label">sort:</span>
@@ -14,8 +31,6 @@
 </div>
 
 <div class="tool-list" id="tool-list">
-  {{ $tools := where .Site.RegularPages "Section" "tools" }}
-  {{ $paginator := .Paginate $tools.ByDate.Reverse }}
   {{ range $paginator.Pages }}
   <article class="tool-card"
     data-date="{{ .Date.UTC.Format "2006-01-02T15:04:05Z07:00" }}"

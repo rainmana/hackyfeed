@@ -6,6 +6,7 @@
     </div>
     <nav>
       <a href="{{ .Site.BaseURL }}">feed</a>
+      {{ with .Site.Params.llmFeedPath }}<a href="{{ . | relURL }}">LLM-Feed</a>{{ end }}
       <a href="{{ "categories/" | relURL }}">categories</a>
       <a href="{{ "awesome/" | relURL }}">sources</a>
       <a href="{{ "pages/about/" | relURL }}">about</a>
