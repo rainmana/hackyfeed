@@ -170,6 +170,8 @@ func TestHugoBuildProducesBoundedToolOnlyRSS(t *testing.T) {
 
 	for _, tc := range []struct{ path, want, reject string }{
 		{"index.html", "tool-54", "About HackyFeed"},
+		{"index.html", "/catalog/llm/feed.xml", "/hackyfeed/llm/"},
+		{"page/2/index.html", "/catalog/llm/", "js/llm-preview.js"},
 		{"pages/index.html", "/catalog/pages/about/", "tool-54"},
 		{"awesome/index.html", "Curated repository lists", "tool-54"},
 		{"pages/about/index.html", "/catalog/feed.xml", "/hackyfeed/feed.xml"},
